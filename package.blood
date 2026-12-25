@@ -1,0 +1,13 @@
+Package {
+    name: "akayubi"
+    version: "0.1.0"
+    entry: "akayubi.main"
+    ffi: Ffi {
+        symbols: ["sim_*"]
+        macos: Link {
+            lib_dirs: ["native"]
+            libs: ["ios_bridge", "objc"]
+            frameworks: ["Foundation", "AppKit", "CoreGraphics"]
+        }
+    }
+}

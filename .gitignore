@@ -1,0 +1,6 @@
+/akayubi
+/.blood
+*.blood-store
+native/*.o
+native/*.a
+.DS_Store

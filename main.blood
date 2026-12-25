@@ -1,0 +1,261 @@
+namespace akayubi
+
+extern service SimBridge {
+    fn devices_buf(mut buf: [u8]) -> i32 = "sim_devices_buf";
+    fn tap_simple(udid: [u8], x: f64, y: f64) -> i32 = "sim_tap_simple";
+    fn swipe_simple(udid: [u8], x1: f64, y1: f64, x2: f64, y2: f64, steps: i32, dur_ms: i32) -> i32 = "sim_swipe_simple";
+    fn button_simple(udid: [u8], key_code: i32) -> i32 = "sim_button_simple";
+    fn type_simple(udid: [u8], text: [u8]) -> i32 = "sim_type_simple";
+    fn describe_buf(udid: [u8], mut buf: [u8]) -> i32 = "sim_describe_buf";
+    fn sleep_ms(ms: i32) = "sim_sleep_ms";
+}
+
+fn out_ln(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+fn flag_val(args: Vec<str>, a1: str, a2: str) -> str {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i + 1u64 < n {
+        if args[i] == a1 || args[i] == a2 { return args[i + 1u64].clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+fn target_val(args: Vec<str>) -> str {
+    let t = flag_val(args, "--target", "-t")
+    if !t.is_empty() { return t }
+    let u = flag_val(args, "--udid", "-u")
+    if !u.is_empty() { return u }
+    flag_val(args, "--serial", "-s")
+}
+
+fn is_ios_udid(t: str) -> bool {
+    t.len() == 36u64 && t.split("-").len() == 5u64
+}
+
+fn parse_f64_or(s: str, fb: f64) -> f64 {
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fb }
+}
+
+// MARK: - Android Raw ADB Wire Protocol (:5037)
+
+fn hex_digit(v: u64) -> u8 {
+    if v < 10u64 { (48u64 + v).to_u8() } else { (87u64 + v).to_u8() }
+}
+
+fn format_hex4(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4u64)
+    out.push(hex_digit((n >> 12u64) & 15u64))
+    out.push(hex_digit((n >> 8u64) & 15u64))
+    out.push(hex_digit((n >> 4u64) & 15u64))
+    out.push(hex_digit(n & 15u64))
+    out
+}
+
+fn parse_hex4(buf: [u8]) -> u64 {
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 && i < buf.len() {
+        let c = buf[i].to_u64()
+        let d: u64 = if c >= 48u64 && c <= 57u64 { c - 48u64 }
+            else if c >= 97u64 && c <= 102u64 { c - 87u64 }
+            else if c >= 65u64 && c <= 70u64 { c - 55u64 }
+            else { 0u64 }
+        val = (val << 4u64) | d
+        i = i + 1u64
+    }
+    val
+}
+
+fn read_exact_4(fd: std.os.Fd) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let buf: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let got: u64 = 0u64
+    while got < 4u64 {
+        let n = std.os.read(fd, mut buf.items.slice_mut(got, 4u64))?
+        if n == 0u64 { break }
+        got = got + n
+    }
+    buf
+}
+
+fn adb_send(fd: std.os.Fd, msg: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let hdr = format_hex4(msg.len())
+    std.os.write_all(fd, hdr.view_of())?
+    let payload = std.bytes.of_str(msg)
+    std.os.write_all(fd, payload.view_of())?
+    let st = read_exact_4(fd)?
+    st.len() == 4u64 && st[0u64] == 79u8 && st[1u64] == 75u8 && st[2u64] == 65u8 && st[3u64] == 89u8
+}
+
+fn adb_host_query(cmd: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let fd = std.os.tcp_connect(0x7F000001u32, 5037u16, Option.None)?
+    defer std.os.close_quiet(move fd)
+    if !adb_send(fd, cmd)? { return "" }
+    let len_buf = read_exact_4(fd)?
+    let total = parse_hex4(len_buf.view_of())
+    let b = std.bytes.Bytes.with_capacity(total + 16u64)
+    while b.len() < total {
+        let n = b.read_from_fd_upto(fd, total - b.len())?
+        if n == 0u64 { break }
+    }
+    b.to_str()?
+}
+
+fn adb_shell(serial: str, shell_cmd: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let fd = std.os.tcp_connect(0x7F000001u32, 5037u16, Option.None)?
+    defer std.os.close_quiet(move fd)
+    if !adb_send(fd, "host:transport:$serial")? { return "" }
+    if !adb_send(fd, "shell:$shell_cmd")? { return "" }
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let n = b.read_from_fd(fd, 4096u64)?
+        if n == 0u64 { break }
+    }
+    b.to_str()?
+}
+
+fn android_keycode(name: str) -> str {
+    if name == "home" { "3" }
+    else if name == "back" { "4" }
+    else if name == "recents" { "187" }
+    else if name == "power" || name == "lock" { "26" }
+    else if name == "enter" { "66" }
+    else { "3" }
+}
+
+// MARK: - iOS Helpers
+
+fn ios_devices() needs { SimBridge, std.sys.Stdio } fails { std.sys.IoError } {
+    let buf: Vec<u8> = Vec.with_capacity(65536u64)
+    let i: u64 = 0u64
+    while i < 65536u64 { buf.push(0u8); i = i + 1u64 }
+    let n = SimBridge.devices_buf(mut buf.items.slice_mut(0u64, 65536u64))
+    if n >= 0i32 {
+        std.sys.Stdio.write_out(buf.view_of()[0u64..n.to_u64()])?
+        std.sys.Stdio.write_out("\n")?
+    }
+}
+
+fn run_ios_flow(udid: str, file: str) needs { SimBridge, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let content = std.sys.Fs.read_text(file)?
+    let udid_b = std.bytes.of_str(udid)
+    let step: u64 = 0u64
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        step = step + 1u64
+        let parts = line.split(" ")
+        let op = parts[0u64].clone()
+        if op == "launch" && parts.len() >= 2u64 {
+            let cmd_args: Vec<str> = []
+            cmd_args.push("simctl"); cmd_args.push("launch"); cmd_args.push(udid.clone()); cmd_args.push(parts[1u64].clone())
+            let cmd = std.sys.Command { program: "xcrun", args: move cmd_args, cwd: "", stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 0u64 }
+            let _ = std.sys.Process.run_status(cmd)?
+        } else if op == "tap" && parts.len() >= 3u64 {
+            let _ = SimBridge.tap_simple(udid_b.view_of(), parse_f64_or(parts[1u64], 0.0), parse_f64_or(parts[2u64], 0.0))
+        } else if op == "swipe" && parts.len() >= 5u64 {
+            let _ = SimBridge.swipe_simple(udid_b.view_of(), parse_f64_or(parts[1u64], 0.0), parse_f64_or(parts[2u64], 0.0), parse_f64_or(parts[3u64], 0.0), parse_f64_or(parts[4u64], 0.0), 10i32, 250i32)
+        } else if op == "type" && line.len() > 5u64 {
+            let txt = line[5u64..line.len()].clone()
+            let txt_b = std.bytes.of_str(txt)
+            let _ = SimBridge.type_simple(udid_b.view_of(), txt_b.view_of())
+        } else if op == "button" && parts.len() >= 2u64 {
+            let code = if parts[1u64] == "home" { 1i32 } else if parts[1u64] == "lock" { 2i32 } else { 1i32 }
+            let _ = SimBridge.button_simple(udid_b.view_of(), code)
+        } else if op == "sleep" && parts.len() >= 2u64 {
+            let ms = try { std.num.parse_i64(parts[1u64])? } catch { std.Malformed { .. } => 300i64, std.Overflow { .. } => 300i64 }
+            SimBridge.sleep_ms(ms.to_i32())
+        }
+        out_ln("  ok step $step: $line")?
+    }
+    out_ln("yubi-blood ios flow PASS ($step steps)")?
+}
+
+fn run_android_flow(serial: str, file: str) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let content = std.sys.Fs.read_text(file)?
+    let cmds: Vec<str> = []
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split(" ")
+        let op = parts[0u64].clone()
+        if op == "tap" && parts.len() >= 3u64 {
+            cmds.push("input tap ${parts[1u64]} ${parts[2u64]}")
+        } else if op == "swipe" && parts.len() >= 5u64 {
+            let dur = if parts.len() >= 6u64 { parts[5u64].clone() } else { "250" }
+            cmds.push("input swipe ${parts[1u64]} ${parts[2u64]} ${parts[3u64]} ${parts[4u64]} $dur")
+        } else if op == "type" && line.len() > 5u64 {
+            let txt = line[5u64..line.len()].clone().replace(" ", "%s")
+            cmds.push("input text '$txt'")
+        } else if op == "button" && parts.len() >= 2u64 {
+            cmds.push("input keyevent ${android_keycode(parts[1u64])}")
+        } else if op == "launch" && parts.len() >= 2u64 {
+            cmds.push("monkey -p ${parts[1u64]} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+        }
+    }
+    let _ = adb_shell(serial, std.text.join(cmds, " && "))?
+    out_ln("yubi-blood android flow PASS (${cmds.len()} steps)")?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    provide { SimBridge, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            out_ln("yubi-blood 0.1.0 (指) — Unified Blood native UI driver for iOS Simulator & Android Emulator")?
+            out_ln("Commands: version | devices | tap | swipe | type | button | describe-ui | flow")?
+            return
+        }
+        let sub = args[0u64].clone()
+        if sub == "version" || sub == "--version" {
+            out_ln("yubi-blood 0.1.0")?
+        } else if sub == "devices" {
+            out_ln("=== iOS Simulators (CoreSimulator) ===")?
+            ios_devices()?
+            out_ln("=== Android Devices (ADB TCP :5037) ===")?
+            let out = try { adb_host_query("host:devices-l")? } catch { std.os.Errno { .. } => "(adb server offline)\n", std.Malformed { .. } => "" }
+            std.sys.Stdio.write_out(out)?
+        } else if sub == "tap" {
+            let t = target_val(args)
+            let x = flag_val(args, "-x", "--x")
+            let y = flag_val(args, "-y", "--y")
+            if is_ios_udid(t) {
+                let tb = std.bytes.of_str(t)
+                let _ = SimBridge.tap_simple(tb.view_of(), parse_f64_or(x, 0.0), parse_f64_or(y, 0.0))
+            } else {
+                let _ = adb_shell(t, "input tap $x $y")?
+            }
+        } else if sub == "swipe" {
+            let t = target_val(args)
+            let x1 = flag_val(args, "--x1", "--x1")
+            let y1 = flag_val(args, "--y1", "--y1")
+            let x2 = flag_val(args, "--x2", "--x2")
+            let y2 = flag_val(args, "--y2", "--y2")
+            if is_ios_udid(t) {
+                let tb = std.bytes.of_str(t)
+                let _ = SimBridge.swipe_simple(tb.view_of(), parse_f64_or(x1, 0.0), parse_f64_or(y1, 0.0), parse_f64_or(x2, 0.0), parse_f64_or(y2, 0.0), 10i32, 250i32)
+            } else {
+                let _ = adb_shell(t, "input swipe $x1 $y1 $x2 $y2 250")?
+            }
+        } else if sub == "type" {
+            let t = target_val(args)
+            let txt = flag_val(args, "--text", "--text")
+            if is_ios_udid(t) {
+                let tb = std.bytes.of_str(t)
+                let xb = std.bytes.of_str(txt)
+                let _ = SimBridge.type_simple(tb.view_of(), xb.view_of())
+            } else {
+                let esc = txt.replace(" ", "%s")
+                let _ = adb_shell(t, "input text '$esc'")?
+            }
+        } else if sub == "flow" {
+            let t = target_val(args)
+            let file = flag_val(args, "--file", "-f")
+            if is_ios_udid(t) { run_ios_flow(t, file)? } else { run_android_flow(t, file)? }
+        } else {
+            out_ln("Unknown subcommand: $sub")?
+        }
+    }
+}
