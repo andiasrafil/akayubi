@@ -8,6 +8,14 @@
 - **Android Emulator (Raw ADB TCP `:5037`):** Pure Blood `std.os.tcp_connect` with **compile-time linear socket safety** (`defer std.os.close_quiet(move fd)`) — zero `adb` subprocess.
 - **`510 KB`** single unified binary covering both iOS & Android.
 
+## Side-by-Side Live Video Comparison (25-Step iPhone 16 E2E Flow)
+
+> **XCTest (`35.19 s`)** vs **`yubi` Rust (`6.09 s`)** vs **`akayubi` Blood (`6.14 s`)** — recorded live on iPhone 16 (iOS 27.2).
+
+![XCTest vs yubi (Rust) vs akayubi (Blood) 25-step iOS E2E comparison](https://raw.githubusercontent.com/andiasrafil/yubi/main/assets/xctest-vs-yubi-vs-akayubi.gif)
+
+[Watch full-resolution MP4](https://github.com/andiasrafil/yubi/raw/main/assets/xctest-vs-yubi-vs-akayubi.mp4)
+
 ## Measured Live Benchmarks (Apple Silicon Mac)
 
 | Platform & Operation | Baseline | `yubi` (Rust) | **`akayubi` (Blood)** |
